@@ -42,18 +42,6 @@ struct ParamsTemplate : Base {
     fp8_e4m3* __restrict__ out_fp8; // [s_q, n_wv_group, wv_group_size * d_v]
     uint32_t* __restrict__ out_sf;   // [s_q, n_wv_group, (wv_group_size*d_v) / 32 / 4], contiguous on the first (s_q) dim
     uint32_t stride_out_sf_wv_group, stride_out_sf_head_dim;
-
-    // Decode, KernelBalanced only (zero otherwise). The last num_split_tokens query tokens each run as num_splits
-    // jobs of num_blocks_per_split KV blocks, after the jobs of the other tokens, so the last wave is spread over
-    // the SMs. Every part but the last to arrive stores its unnormalized O and (max, sum) to the accumulators; the
-    // last part, counted in split_counters (zero between launches; that part resets them), merges them with its own
-    // and runs the epilogue
-    uint32_t num_split_tokens;
-    uint32_t num_splits;
-    uint32_t num_blocks_per_split;
-    float* __restrict__ split_o_accum;      // [num_split_tokens * num_splits, D_VO / 4 / 2, 128 threads] of float4
-    float2* __restrict__ split_ml_accum;    // [num_split_tokens * num_splits, h_q]: (max in log2 units, row sum)
-    uint32_t* __restrict__ split_counters;  // [num_split_tokens][2]: parts arrived, parts stored
 };
 
 template<SparseAttnFwdMode FWD_MODE>

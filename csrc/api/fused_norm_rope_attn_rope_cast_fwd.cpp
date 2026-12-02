@@ -23,28 +23,6 @@ using DecodeParams = ascend::prefill::sparse_fwd::ParamT<SparseAttnFwdMode::Deco
 
 #endif
 
-#ifdef FLASH_MLA_IS_BUILD_ON_CUDA
-// The arrival counters of KernelBalanced's split tokens, one buffer per device, zeroed once: the part that merges a
-// token resets its counter, so the buffer is zero between launches. Launches that share it must not overlap, as on
-// one stream. Returns nullptr when the buffer would first be allocated during stream capture
-static uint32_t* get_split_counters(int device, cudaStream_t stream, uint32_t count) {
-    static constexpr uint32_t CAPACITY = 1024;
-    static constexpr int MAX_DEVICES = 64;
-    static uint32_t* counters[MAX_DEVICES] = {};
-    STD_TORCH_CHECK(count <= CAPACITY && device < MAX_DEVICES);
-    if (counters[device] == nullptr) {
-        cudaStreamCaptureStatus capture_status;
-        STD_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
-        if (capture_status != cudaStreamCaptureStatusNone) {
-            return nullptr;
-        }
-        STD_CUDA_CHECK(cudaMalloc(&counters[device], CAPACITY * sizeof(uint32_t)));
-        STD_CUDA_CHECK(cudaMemset(counters[device], 0, CAPACITY * sizeof(uint32_t)));
-    }
-    return counters[device];
-}
-#endif
-
 static Tensor allocate_scale_factor(uint32_t batch_size, uint32_t hidden_dim, uint32_t scale_gran, const Tensor &like, std::optional<uint32_t> extra_dim = std::nullopt) {
     // Allocate a scale factor tensor, which should have shape ([extra_dim], batch_size, hidden_dim / (scale_gran*SCALE_PACK_SIZE))
     // Meet DeepGEMM's SF requirement under use_tma_aligned_col_major_sf == True, round_sf == True, and use_packed_ue8m0 == True
@@ -639,34 +617,6 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
         (uint32_t)int64_stride_to_int(out_sf.stride(1)),
         (uint32_t)int64_stride_to_int(out_sf.stride(2))
     };
-
-    // KernelBalanced: when the last wave of one-token jobs fills at most half of the SMs, each token of that wave
-    // runs as several jobs over consecutive KV blocks (at most MAX_SPLITS, as many as the SMs allow), which are
-    // merged by the kernel. A fuller last wave, or a launch that would allocate the counters during capture, runs
-    // every token whole
-    static constexpr int MAX_SPLITS = 4;
-    static constexpr int B_TOPK = 64;
-    Tensor split_o_accum, split_ml_accum;
-    if (balanced && h_q == 64 && extra_model_type == ModelType::V41_FP4) {
-        const int num_sms = get_num_sms();
-        const int last_wave = s_q % num_sms;
-        const int num_token_blocks = (topk + extra_topk + B_TOPK - 1) / B_TOPK;
-        int num_splits = std::min({MAX_SPLITS, last_wave > 0 ? num_sms / last_wave : 0, num_token_blocks});
-        uint32_t *counters = num_splits >= 2 ? get_split_counters(q.get_device_index(), params.stream, last_wave * 2) : nullptr;
-        if (counters != nullptr) {
-            const int blocks_per_split = (num_token_blocks + num_splits - 1) / num_splits;
-            num_splits = (num_token_blocks + blocks_per_split - 1) / blocks_per_split;
-            const int num_parts = last_wave * num_splits;
-            split_o_accum = torch::stable::new_empty(q, {num_parts, h_q * d_v}, ScalarType::Float);
-            split_ml_accum = torch::stable::new_empty(q, {num_parts, h_q, 2}, ScalarType::Float);
-            params.num_split_tokens = last_wave;
-            params.num_splits = num_splits;
-            params.num_blocks_per_split = blocks_per_split;
-            params.split_o_accum = (float*)split_o_accum.data_ptr();
-            params.split_ml_accum = (float2*)split_ml_accum.data_ptr();
-            params.split_counters = counters;
-        }
-    }
 
     DISPATCH_NUM_HEADS(h_q, H_Q, ([&]() {
         DISPATCH_BOOLEAN_FLAG(enable_q_norm, ENABLE_Q_NORM, ([&]() {

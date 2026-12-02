@@ -453,52 +453,10 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
         // Decoding only:
         uint32_t extra_topk_length;     // Number of valid extra-topk entries of the current request
         uint32_t num_orig_slots;        // Number of slots occupied by the orig KV in the unified slot space, i.e. slots < num_orig_slots come from `kv`/`indices` (will be set to -1 if we don't have so many valid indices) while the others come from `extra_kv`/`extra_indices`. 0xFFFFFFFF when there is no extra KV (so that every slot belongs to the orig KV)
-        // KernelBalanced only: a part of a split token. Its slots are the token's slots from a multiple of B_TOPK on,
-        // seen as the slots of a job of their own: topk_length, extra_topk_length and num_orig_slots count from its
-        // first slot, which is entry orig_index_offset of the token's `indices` row or entry extra_index_offset of
-        // its `extra_indices` row
-        bool is_split;
-        uint32_t split_idx;
-        uint32_t split_token_idx;
-        uint32_t orig_index_offset;
-        uint32_t extra_index_offset;
     };
 
     auto _make_outer_loop_args = [&](uint32_t job_idx_mod_2, uint32_t cta_x_idx) -> OuterloopArgs {
         uint32_t s_q_idx = cta_x_idx / CLUSTER_SIZE;
-        if constexpr (BALANCED) {
-            // Jobs [0, num_whole_tokens) are the first tokens, whole; the rest are the parts of the last tokens
-            const uint32_t num_whole_tokens = params.s_q - params.num_split_tokens;
-            if (cta_x_idx >= num_whole_tokens) {
-                const uint32_t part_idx = cta_x_idx - num_whole_tokens;
-                const uint32_t split_token_idx = part_idx / params.num_splits;
-                const uint32_t split_idx = part_idx % params.num_splits;
-                s_q_idx = num_whole_tokens + split_token_idx;
-                const uint32_t topk = params.topk;
-                const uint32_t topk_length = params.topk_length ? (uint32_t)__ldg(params.topk_length + s_q_idx) : topk;
-                const uint32_t extra_topk_length = params.extra_topk_length ? (uint32_t)__ldg(params.extra_topk_length + s_q_idx) : (uint32_t)params.extra_topk;
-                const uint32_t num_token_blocks = ku::ceil_div(topk + extra_topk_length, (uint32_t)B_TOPK);
-                const uint32_t first_block = split_idx * params.num_blocks_per_split;
-                const uint32_t first_slot = first_block * B_TOPK;
-                const uint32_t extra_index_offset = first_slot > topk ? first_slot - topk : 0;
-                // A part past the token's valid slots still runs one block, every slot of it masked
-                const uint32_t num_kv_blocks = first_block < num_token_blocks ? std::min(params.num_blocks_per_split, num_token_blocks - first_block) : 1u;
-                return {
-                    true,
-                    s_q_idx,
-                    job_idx_mod_2,
-                    topk_length > first_slot ? topk_length - first_slot : 0u,
-                    num_kv_blocks,
-                    extra_topk_length > extra_index_offset ? extra_topk_length - extra_index_offset : 0u,
-                    topk > first_slot ? topk - first_slot : 0u,
-                    true,
-                    split_idx,
-                    split_token_idx,
-                    std::min(first_slot, topk),
-                    extra_index_offset
-                };
-            }
-        }
         if constexpr (IS_DECODE) {
             uint32_t topk_length = params.topk_length ? (uint32_t)__ldg(params.topk_length + s_q_idx) : (uint32_t)params.topk;
             uint32_t extra_topk_length = params.extra_topk_length ? (uint32_t)__ldg(params.extra_topk_length + s_q_idx) : (uint32_t)params.extra_topk;
@@ -714,11 +672,7 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
             float li = smem.rowwise_li_buf[idx_in_warpgroup] + smem.rowwise_li_buf[idx_in_warpgroup ^ 64];
             smem.bar_li_mi_empty.arrive();
 
-            bool writes_lse = idx_in_warpgroup < H_Q_PER_CTA;
-            if constexpr (BALANCED) {
-                writes_lse &= !cur_job.is_split;    // A split token's lse is written by the part that merges it
-            }
-            if (writes_lse) {
+            if (idx_in_warpgroup < H_Q_PER_CTA) {
                 uint32_t global_index = cur_job.s_q_idx * H_Q + cta_idx * H_Q_PER_CTA + idx_in_warpgroup;
                 float cur_lse = fmaf(mi, CUDART_LN2_F, logf(li));
                 cur_lse = cur_lse == -CUDART_INF_F ? +CUDART_INF_F : cur_lse;
@@ -850,155 +804,6 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
                     "evict_first"
                 );
             };
-
-            if constexpr (BALANCED) {
-                if (cur_job.is_split) {
-                    // A part of a split token. Each part takes an arrival ticket first; every part but the last stores
-                    // its O and (mi, li) and counts itself done. The last part waits until the others are done (they
-                    // wait on nothing, so they finish), merges their O with its own, still in TMEM, and runs the
-                    // tiles' epilogue on the merged O. A thread's 8 tiles of 32 columns are 64 float4, stored as
-                    // [tile * 8 + k][thread] so that a warp's accesses to one float4 index are contiguous
-                    static constexpr uint32_t NUM_TILES = NUM_MMA_ATOMS * NUM_EPILOGUE_TILES_PER_ATOM;
-                    static constexpr uint32_t NUM_FLOAT4_PER_TILE = EPILOGUE_TILE_SIZE / 4;
-                    static constexpr uint32_t PART_FLOAT4S = NUM_TILES * NUM_FLOAT4_PER_TILE * 128;
-                    const uint32_t first_part = cur_job.split_token_idx * params.num_splits;
-                    uint32_t *arrive_counter = params.split_counters + cur_job.split_token_idx * 2;
-                    uint32_t *done_counter = arrive_counter + 1;
-                    float4 *o_accum = (float4*)params.split_o_accum + idx_in_warpgroup;
-                    auto tile_tmem_col = [&](uint32_t t) {
-                        return tmem_cols::O + t / NUM_EPILOGUE_TILES_PER_ATOM * NUM_O_TMEM_COLS_PER_ATOM + t % NUM_EPILOGUE_TILES_PER_ATOM * EPILOGUE_TILE_SIZE;
-                    };
-                    auto release_tmem_o = [&]() {
-                        ku::tcgen05_before_thread_sync();
-                        if (!is_last_job) {
-                            arrive_on_cta0_barrier(smem.bar_tO_empty);
-                        }
-                    };
-
-                    if (idx_in_warpgroup == 0) {
-                        smem.split_arrival[0] = atomicAdd(arrive_counter, 1u);
-                    }
-                    NamedBarrier::arrive_and_wait(128, barrier_ids::WG0_SYNC);
-                    const uint32_t ticket = smem.split_arrival[0];
-                    // The parts that are not last store under their ticket, so the last part reads parts [0, num_splits - 1)
-                    if (ticket + 1 != params.num_splits) {
-                        CUTE_NO_UNROLL
-                        for (uint32_t t = 0; t < NUM_TILES; ++t) {
-                            float output[EPILOGUE_TILE_SIZE];
-                            ku::tmem_ld_32dp32bNx<EPILOGUE_TILE_SIZE>(tile_tmem_col(t), output);
-                            cutlass::arch::fence_view_async_tmem_load();
-                            if (t + 1 == NUM_TILES) {
-                                release_tmem_o();
-                            }
-                            float4 *dst = o_accum + (size_t)(first_part + ticket) * PART_FLOAT4S + t * NUM_FLOAT4_PER_TILE * 128;
-                            CUTE_UNROLL
-                            for (uint32_t k = 0; k < NUM_FLOAT4_PER_TILE; ++k) {
-                                __stcg(dst + k * 128, *(const float4*)(output + k * 4));
-                            }
-                        }
-                        if (idx_in_warpgroup < H_Q_PER_CTA) {
-                            __stcg(params.split_ml_accum + (first_part + ticket) * H_Q + idx_in_warpgroup, float2{mi, li});
-                        }
-                        __threadfence();
-                        NamedBarrier::arrive_and_wait(128, barrier_ids::WG0_SYNC);
-                        if (idx_in_warpgroup == 0) {
-                            atomicAdd(done_counter, 1u);
-                        }
-                        return;
-                    }
-
-                    // The last part: wait for the others' stores, then reset the counters for the next launch
-                    if (idx_in_warpgroup == 0) {
-                        while (true) {
-                            uint32_t num_done;
-                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(num_done) : "l"(done_counter) : "memory");
-                            if (num_done + 1 == params.num_splits) {
-                                break;
-                            }
-                            __nanosleep(64);
-                        }
-                        *arrive_counter = 0;
-                        *done_counter = 0;
-                    }
-                    NamedBarrier::arrive_and_wait(128, barrier_ids::WG0_SYNC);
-                    __threadfence();
-                    const uint32_t head = idx_in_warpgroup % H_Q_PER_CTA;
-                    const uint32_t num_others = params.num_splits - 1;
-                    float max_mi = mi;
-                    CUTE_UNROLL
-                    for (uint32_t p = 0; p < MAX_SPLITS - 1; ++p) {
-                        if (p < num_others) {
-                            max_mi = max(max_mi, __ldcg(params.split_ml_accum + (first_part + p) * H_Q + head).x);
-                        }
-                    }
-                    float part_weights[MAX_SPLITS - 1];
-                    const float own_weight = max_mi == -CUDART_INF_F ? 0.0f : exp2f(mi - max_mi);
-                    float merged_li = own_weight * li;
-                    CUTE_UNROLL
-                    for (uint32_t p = 0; p < MAX_SPLITS - 1; ++p) {
-                        part_weights[p] = 0.0f;
-                        if (p < num_others && max_mi != -CUDART_INF_F) {
-                            float2 ml = __ldcg(params.split_ml_accum + (first_part + p) * H_Q + head);
-                            part_weights[p] = exp2f(ml.x - max_mi);
-                            merged_li = fmaf(part_weights[p], ml.y, merged_li);
-                        }
-                    }
-                    if (idx_in_warpgroup < H_Q_PER_CTA) {
-                        float cur_lse = fmaf(max_mi, CUDART_LN2_F, logf(merged_li));
-                        cur_lse = cur_lse == -CUDART_INF_F ? +CUDART_INF_F : cur_lse;
-                        params.lse[cur_job.s_q_idx * H_Q + head] = cur_lse;
-                    }
-                    output_scale = merged_li == 0.0f ? 0.0f : __fdividef(1.0f, merged_li + exp2f(attn_sink - max_mi));
-
-                    // The other parts' tile t + 1 is prefetched into L1 while tile t is merged, so each tile's loads hit L1
-                    // and the L2 round trips overlap the merge instead of adding up
-                    auto prefetch_tile = [&](uint32_t t) {
-                        CUTE_UNROLL
-                        for (uint32_t p = 0; p < MAX_SPLITS - 1; ++p) {
-                            if (p < num_others) {
-                                const float4 *src = o_accum + (size_t)(first_part + p) * PART_FLOAT4S + t * NUM_FLOAT4_PER_TILE * 128;
-                                CUTE_UNROLL
-                                for (uint32_t k = 0; k < NUM_FLOAT4_PER_TILE; ++k) {
-                                    asm volatile("prefetch.global.L1 [%0];" :: "l"(src + k * 128));
-                                }
-                            }
-                        }
-                    };
-                    prefetch_tile(0);
-                    CUTE_NO_UNROLL
-                    for (uint32_t t = 0; t < NUM_TILES; ++t) {
-                        if (t + 1 < NUM_TILES) {
-                            prefetch_tile(t + 1);
-                        }
-                        float merged[EPILOGUE_TILE_SIZE];
-                        ku::tmem_ld_32dp32bNx<EPILOGUE_TILE_SIZE>(tile_tmem_col(t), merged);
-                        cutlass::arch::fence_view_async_tmem_load();
-                        if (t + 1 == NUM_TILES) {
-                            release_tmem_o();
-                        }
-                        CUTE_UNROLL
-                        for (uint32_t j = 0; j < EPILOGUE_TILE_SIZE; ++j) {
-                            merged[j] *= own_weight;
-                        }
-                        CUTE_UNROLL
-                        for (uint32_t p = 0; p < MAX_SPLITS - 1; ++p) {
-                            if (p < num_others) {
-                                const float4 *src = o_accum + (size_t)(first_part + p) * PART_FLOAT4S + t * NUM_FLOAT4_PER_TILE * 128;
-                                CUTE_UNROLL
-                                for (uint32_t k = 0; k < NUM_FLOAT4_PER_TILE; ++k) {
-                                    float4 v = __ldca(src + k * 128);
-                                    merged[k * 4 + 0] = fmaf(part_weights[p], v.x, merged[k * 4 + 0]);
-                                    merged[k * 4 + 1] = fmaf(part_weights[p], v.y, merged[k * 4 + 1]);
-                                    merged[k * 4 + 2] = fmaf(part_weights[p], v.z, merged[k * 4 + 2]);
-                                    merged[k * 4 + 3] = fmaf(part_weights[p], v.w, merged[k * 4 + 3]);
-                                }
-                            }
-                        }
-                        finish_tile(t / NUM_EPILOGUE_TILES_PER_ATOM, t % NUM_EPILOGUE_TILES_PER_ATOM, merged, get_max<EPILOGUE_TILE_SIZE, true>(merged));
-                    }
-                    return;
-                }
-            }
 
             if constexpr (EPILOGUE_TILES_AHEAD > 0) {
                 // The TMEM loads run EPILOGUE_TILES_AHEAD tiles ahead of the conversion. A tcgen05.wait::ld covers every load
@@ -1458,10 +1263,6 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
                 } else {
                     int *indices_base = params.indices + (int64_t)cur_job.s_q_idx * params.stride_indices_s_q;
                     int *extra_indices_base = params.extra_indices + (int64_t)cur_job.s_q_idx * params.stride_extra_indices_s_q;
-                    if constexpr (BALANCED) {
-                        indices_base += cur_job.orig_index_offset;
-                        extra_indices_base += cur_job.extra_index_offset;
-                    }
                     // The indices of a block are loaded one block ahead, into registers: the load is a global read
                     // with no shared-memory destination, so it needs neither the metadata buffer nor a barrier, and
                     // its DRAM round trip overlaps with this block's coordinate and scale arithmetic. Inside the
@@ -1869,10 +1670,8 @@ void KernelBase<CONFIG, BALANCED_>::run(const Params &params) {
     constexpr size_t smem_size = sizeof(SharedMemoryPlan);
     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 
-    // KernelBalanced runs each split token as num_splits jobs
-    const uint32_t num_jobs = BALANCED ? params.s_q + params.num_split_tokens * (params.num_splits - 1) : params.s_q;
     cutlass::ClusterLaunchParams launch_params = {
-        dim3(num_jobs * CLUSTER_SIZE, 1, 1),
+        dim3(params.s_q * CLUSTER_SIZE, 1, 1),
         dim3(NUM_THREADS, 1, 1),
         dim3(CLUSTER_SIZE, 1, 1),
         smem_size,

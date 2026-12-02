@@ -191,8 +191,6 @@ static_assert(24 <= WG1_REGS && 24 <= WG2_REGS && WG0_REGS <= 256 && WG3_REGS <=
 static constexpr bool GROUP_Q_LOADS = CLUSTER_SIZE == 1;
 
 static constexpr uint32_t NUM_THREADS = 512;
-// The most parts a split token runs as; a merging thread keeps one weight per part in registers
-static constexpr uint32_t MAX_SPLITS = 4;
 // Every thread that calls get_next_job arrives on bar_clc_empty once per CLC round, and this count
 // is that barrier's expected arrival count. In decode warp 11 runs the job loop too (its front
 // crosses job boundaries), so its 32 threads are counted
@@ -282,7 +280,6 @@ struct SharedMemoryPlan {
     float rowwise_max_buf[128];
     float rowwise_mi_buf[H_Q_PER_CTA];
     float rowwise_li_buf[128];    // 128: warpgroup size
-    uint32_t split_arrival[BALANCED ? 1 : 0];   // The value of a split part's counter before its arrival
 
     transac_bar_t bar_kv_slot_full[NUM_KV_SLOTS], bar_kv_slot_empty[NUM_KV_SLOTS];
     transac_bar_t bar_indices_full[NUM_INDICES_BUFS], bar_indices_empty[NUM_INDICES_BUFS];
@@ -367,11 +364,10 @@ static void run(const Params &params);
 template<Config CONFIG>
 struct Kernel : KernelBase<CONFIG, false> {};
 
-// Decode only: launched with programmatic dependent launch, so its prologue overlaps the previous kernel, and
-// splits the KV of the tokens of a partly filled last wave across several CTAs (see Params::num_split_tokens)
+// Decode only: launched with programmatic dependent launch, so its prologue overlaps the previous kernel
 template<Config CONFIG>
 struct KernelBalanced : KernelBase<CONFIG, true> {
-    static_assert(is_decode_v<CONFIG.FWD_MODE> && CONFIG.H_Q == 64);
+    static_assert(is_decode_v<CONFIG.FWD_MODE>);
 };
 
 }
