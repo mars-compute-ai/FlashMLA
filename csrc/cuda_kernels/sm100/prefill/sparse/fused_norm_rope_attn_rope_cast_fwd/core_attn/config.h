@@ -85,7 +85,7 @@ using namespace cute;
 
 // The kernel body, shared by the stock kernel (Kernel), the decode variant that balances its last wave
 // and overlaps its launch with the previous kernel (KernelBalanced), and the decode variant that cuts the launch's
-// (token, KV block) units into equal per-CTA ranges (KernelStreamK)
+// (token, KV block) units into per-CTA ranges of balanced cost (KernelStreamK)
 template<Config CONFIG, bool BALANCED_, bool STREAM_K_>
 struct KernelBase {
 
@@ -374,8 +374,9 @@ struct KernelBalanced : KernelBase<CONFIG, true, false> {
 };
 
 // Decode only (h64): the s_q * sk_blocks_per_token (token, KV block) units of the launch, in token-major order, are cut
-// into sk_num_ctas equal ranges, one per CTA, without CLC. The host makes every range at least one token long, so a token
-// is cut at most once, between two neighbouring CTAs: the lower one runs the token's head (the helper part), stores its
+// into sk_num_ctas ranges, one per CTA, without CLC; the host balances their modeled time (blocks, jobs, the helper's
+// store and the finisher's merge) and makes every range at least one token's blocks minus one long, so a token is cut at
+// most once, between two neighbouring CTAs: the lower one runs the token's head (the helper part), stores its
 // unnormalized O and (max, sum), and raises its flag; the higher one runs the tail (the finisher part), merges the
 // helper's O into its own and runs the epilogue. Each CTA runs its helper part first and its finisher part last, so a
 // helper's store is long done when its finisher reads it, and a finisher only ever waits for a lower CTA, which the

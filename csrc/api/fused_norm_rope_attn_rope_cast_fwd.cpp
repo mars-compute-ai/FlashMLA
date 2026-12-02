@@ -1,3 +1,4 @@
+#include <vector>
 #include "common.h"
 
 #include "params.h"
@@ -46,6 +47,61 @@ static uint32_t* get_stream_k_flags(int device, cudaStream_t stream, uint32_t co
     return flags[device];
 }
 #endif
+
+// The time model of a KernelStreamK range, in us measured on B300 at 192 query tokens: per KV block, per job (the
+// fixed time of a token or part), per helper part (its partial O store) and per finisher part (its copy and merge)
+struct StreamKCostModel {
+    static constexpr double BLOCK_US = 1.35;
+    static constexpr double JOB_US = 1.4;
+    static constexpr double HELPER_US = 0.5;
+    static constexpr double FINISHER_US = 1.1;
+
+    static double range_us(int64_t begin, int64_t end, int blocks_per_token) {
+        const int64_t num_jobs = (end - 1) / blocks_per_token - begin / blocks_per_token + 1;
+        return (end - begin) * BLOCK_US + num_jobs * JOB_US
+            + (end % blocks_per_token != 0 ? HELPER_US : 0.0) + (begin % blocks_per_token != 0 ? FINISHER_US : 0.0);
+    }
+};
+
+// The cuts of KernelStreamK's ranges over num_units (token, KV block) units, at most max_ctas ranges: the greedy cuts (each
+// range as long as the makespan allows) for the smallest makespan found by bisection. Empty when no makespan up to
+// max_makespan_us fits, or when a range would be shorter than blocks_per_token - 1, which could cut a token twice
+static std::vector<uint32_t> stream_k_cuts(int64_t num_units, int blocks_per_token, int max_ctas, double max_makespan_us) {
+    auto greedy = [&](double makespan_us) {
+        std::vector<uint32_t> cuts = {0};
+        int64_t begin = 0;
+        while (begin < num_units) {
+            if ((int)cuts.size() > max_ctas) {
+                return std::vector<uint32_t>{};
+            }
+            int64_t end = begin + 1;
+            while (end < num_units && StreamKCostModel::range_us(begin, end + 1, blocks_per_token) <= makespan_us) {
+                ++end;
+            }
+            if (StreamKCostModel::range_us(begin, end, blocks_per_token) > makespan_us) {
+                return std::vector<uint32_t>{};
+            }
+            cuts.push_back((uint32_t)end);
+            begin = end;
+        }
+        return cuts;
+    };
+    if (greedy(max_makespan_us).empty()) {
+        return {};
+    }
+    double lo = 0.0, hi = max_makespan_us;
+    for (int i = 0; i < 40; ++i) {
+        const double mid = (lo + hi) / 2;
+        (greedy(mid).empty() ? lo : hi) = mid;
+    }
+    std::vector<uint32_t> cuts = greedy(hi);
+    for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+        if (cuts[i + 1] - cuts[i] + 1 < (uint32_t)blocks_per_token) {
+            return {};
+        }
+    }
+    return cuts;
+}
 
 static Tensor allocate_scale_factor(uint32_t batch_size, uint32_t hidden_dim, uint32_t scale_gran, const Tensor &like, std::optional<uint32_t> extra_dim = std::nullopt) {
     // Allocate a scale factor tensor, which should have shape ([extra_dim], batch_size, hidden_dim / (scale_gran*SCALE_PACK_SIZE))
@@ -643,30 +699,32 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
         (uint32_t)int64_stride_to_int(out_sf.stride(2))
     };
 
-    // KernelStreamK: one CTA per SM, each over an equal range of the s_q * blocks_per_token (token, KV block) units. It
-    // pays where the stock kernel's last wave of one-token jobs is partly empty: it runs ceil(units / SMs) blocks per CTA
-    // where the stock kernel runs ceil(s_q / SMs) * blocks_per_token, and a cut token costs about a job's fixed time
-    // and a merge, about MIN_SAVED_BLOCKS blocks. With s_q > SMs every range holds at least one token's blocks, so a
-    // token is cut at most once (see core_attn/config.h)
+    // KernelStreamK (see core_attn/config.h) pays where the stock kernel's last wave of one-token jobs is partly empty.
+    // Its ranges end at the cuts stream_k_cuts returns, which balance each CTA's modeled time; it runs only when that
+    // time beats the stock kernel's model by MIN_SAVED_US
     Tensor sk_o_accum, sk_ml_accum;
     bool use_stream_k = false;
     if (stream_k && h_q == 64 && extra_model_type == ModelType::V41_FP4 && extra_topk > 0) {
         static constexpr int B_TOPK = 64;
-        static constexpr int MIN_SAVED_BLOCKS = 3;
+        static constexpr double MIN_SAVED_US = 3 * StreamKCostModel::BLOCK_US;
         const int num_sms = get_num_sms();
         const int blocks_per_token = (topk + extra_topk + B_TOPK - 1) / B_TOPK;
         const int64_t num_units = (int64_t)s_q * blocks_per_token;
-        const int64_t stock_blocks = (int64_t)((s_q + num_sms - 1) / num_sms) * blocks_per_token;
-        const int64_t stream_k_blocks = (num_units + num_sms - 1) / num_sms;
-        uint32_t *flags = nullptr;
-        if (s_q > num_sms && stock_blocks - stream_k_blocks >= MIN_SAVED_BLOCKS) {
-            flags = get_stream_k_flags(q.get_device_index(), params.stream, num_sms);
+        const double stock_us = (double)((s_q + num_sms - 1) / num_sms) * (blocks_per_token * StreamKCostModel::BLOCK_US + StreamKCostModel::JOB_US);
+        std::vector<uint32_t> cuts;
+        if (s_q > num_sms && num_units < 65536) {
+            cuts = stream_k_cuts(num_units, blocks_per_token, std::min(num_sms, sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::MAX_STREAM_K_CTAS), stock_us - MIN_SAVED_US);
         }
+        uint32_t *flags = cuts.empty() ? nullptr : get_stream_k_flags(q.get_device_index(), params.stream, num_sms);
         if (flags != nullptr) {
-            sk_o_accum = torch::stable::new_empty(q, {num_sms, h_q * d_v}, ScalarType::BFloat16);
-            sk_ml_accum = torch::stable::new_empty(q, {num_sms, h_q, 2}, ScalarType::Float);
-            params.sk_num_ctas = num_sms;
+            const int num_ctas = (int)cuts.size() - 1;
+            sk_o_accum = torch::stable::new_empty(q, {num_ctas, h_q * d_v}, ScalarType::BFloat16);
+            sk_ml_accum = torch::stable::new_empty(q, {num_ctas, h_q, 2}, ScalarType::Float);
+            params.sk_num_ctas = num_ctas;
             params.sk_blocks_per_token = blocks_per_token;
+            for (int i = 0; i <= num_ctas; ++i) {
+                params.sk_range_begin[i] = (uint16_t)cuts[i];
+            }
             params.sk_o_accum = (float*)sk_o_accum.data_ptr();
             params.sk_ml_accum = (float2*)sk_ml_accum.data_ptr();
             params.sk_flags = flags;

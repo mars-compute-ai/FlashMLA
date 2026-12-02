@@ -17,6 +17,9 @@ struct Config {
     bool ENABLE_Q_NORM;
 };
 
+// The most CTAs KernelStreamK launches (one per SM)
+static constexpr int MAX_STREAM_K_CTAS = 160;
+
 // Parameters for the fused Q-b-norm + Q RoPE + Core Attention Forward (prefill/decoding) + O RoPE + O Cast kernel
 template<typename Base>
 struct ParamsTemplate : Base {
@@ -43,10 +46,12 @@ struct ParamsTemplate : Base {
     uint32_t* __restrict__ out_sf;   // [s_q, n_wv_group, (wv_group_size*d_v) / 32 / 4], contiguous on the first (s_q) dim
     uint32_t stride_out_sf_wv_group, stride_out_sf_head_dim;
 
-    // Decode, KernelStreamK only (zero otherwise); see core_attn/config.h. A helper part stores into the slot of its
-    // CTA; sk_flags is zero between launches (each finisher resets the flag it consumed)
+    // Decode, KernelStreamK only (zero otherwise); see core_attn/config.h. CTA c runs units [sk_range_begin[c],
+    // sk_range_begin[c + 1]). A helper part stores into the slot of its CTA; sk_flags is zero between launches (each
+    // finisher resets the flag it consumed)
     uint32_t sk_num_ctas;
     uint32_t sk_blocks_per_token;
+    uint16_t sk_range_begin[MAX_STREAM_K_CTAS + 1];
     float* __restrict__ sk_o_accum;     // [sk_num_ctas][32 uint4 per thread][128 threads] of 8 bf16: the unnormalized O
     float2* __restrict__ sk_ml_accum;   // [sk_num_ctas][h_q]: (max in log2 units, row sum)
     uint32_t* __restrict__ sk_flags;    // [sk_num_ctas]: 1 once the CTA's helper part has stored

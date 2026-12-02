@@ -519,9 +519,8 @@ void KernelBase<CONFIG, BALANCED_, STREAM_K_>::devfunc(const Params &params, con
             return OuterloopArgs {false};
         } else {
             const uint32_t blocks_per_token = params.sk_blocks_per_token;
-            const uint64_t num_units = (uint64_t)params.s_q * blocks_per_token;
-            const uint32_t range_begin = (uint32_t)(num_units * blockIdx.x / params.sk_num_ctas);
-            const uint32_t range_end = (uint32_t)(num_units * (blockIdx.x + 1) / params.sk_num_ctas);
+            const uint32_t range_begin = params.sk_range_begin[blockIdx.x];
+            const uint32_t range_end = params.sk_range_begin[blockIdx.x + 1];
             const uint32_t first_token = range_begin / blocks_per_token;
             const uint32_t last_token = (range_end - 1) / blocks_per_token;
             const bool has_finisher = range_begin % blocks_per_token != 0;
