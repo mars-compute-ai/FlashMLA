@@ -322,7 +322,9 @@ struct DequantRows {
 // `map_before_split` and has no per-group map select. The maps are byte offsets into tma_params: a select between two
 // pointers into the kernel parameters whose result is an operand of the gather asm makes cicc (CUDA 13.1) crash, in a
 // lambda as well as in a function
-template<bool MIXED_BLOCK, uint32_t NUM_GATHER_GROUPS, uint32_t RAW_KV_GROUP_BYTES>
+// CACHE_HINT: EVICT_FIRST in the stock kernel; KernelBalanced keeps the rows (EVICT_LAST) for the other query tokens of
+// the request, which read most of the same rows
+template<bool MIXED_BLOCK, uint32_t NUM_GATHER_GROUPS, uint32_t RAW_KV_GROUP_BYTES, int64_t CACHE_HINT = (int64_t)TMA::CacheHintSm90::EVICT_FIRST>
 __device__ __forceinline__ void issue_raw_gathers(
     const int4 *coords, const uint8_t *maps_base, uint32_t map_before_split, uint32_t map_from_split, uint32_t first_extra_group,
     transac_bar_t &bar_raw_kv_full, uint8_t *slot_base
@@ -351,7 +353,7 @@ __device__ __forceinline__ void issue_raw_gathers(
                 slot_base + g * RAW_KV_GROUP_BYTES,
                 0,
                 burst_coords[i],
-                (int64_t)TMA::CacheHintSm90::EVICT_FIRST
+                CACHE_HINT
             );
         }
     }
@@ -1425,9 +1427,9 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
                         const int4 *coords = (const int4*)smem.decode_tma_coords[indices_buf_idx];
                         const uint32_t num_orig_rows = get_num_orig_rows(job, kv_block_idx);
                         if (0 < num_orig_rows && num_orig_rows < B_TOPK) {
-                            issue_raw_gathers<true, B_TOPK / 4, RAW_KV_GROUP_BYTES>(coords, maps_base, orig_map, extra_map, num_orig_rows / 4, smem.bar_raw_kv_full[raw_buf], slot_base);
+                            issue_raw_gathers<true, B_TOPK / 4, RAW_KV_GROUP_BYTES, RAW_GATHER_CACHE_HINT>(coords, maps_base, orig_map, extra_map, num_orig_rows / 4, smem.bar_raw_kv_full[raw_buf], slot_base);
                         } else {
-                            issue_raw_gathers<false, B_TOPK / 4, RAW_KV_GROUP_BYTES>(coords, maps_base, num_orig_rows == 0 ? extra_map : orig_map, 0, 0, smem.bar_raw_kv_full[raw_buf], slot_base);
+                            issue_raw_gathers<false, B_TOPK / 4, RAW_KV_GROUP_BYTES, RAW_GATHER_CACHE_HINT>(coords, maps_base, num_orig_rows == 0 ? extra_map : orig_map, 0, 0, smem.bar_raw_kv_full[raw_buf], slot_base);
                         }
                         // The raw row widths of this CTA (both caches have the same width unless the extra cache is fp4)
                         const uint32_t orig_stride = cta_idx == 0 ? KVFormatCta<MODEL_TYPE, 0>::RAW_TOKEN_SMEM_STRIDE : KVFormatCta<MODEL_TYPE, CLUSTER_SIZE - 1>::RAW_TOKEN_SMEM_STRIDE;

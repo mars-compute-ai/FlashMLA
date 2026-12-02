@@ -223,6 +223,8 @@ static constexpr uint32_t NUM_EPILOGUE_TILES = D_VO / FOLD_FACTOR / O_QUANT_TILE
 static constexpr uint32_t EPILOGUE_TILES_AHEAD = WIDE_WG0 ? std::min(6u, NUM_EPILOGUE_TILES) : 0;
 
 static constexpr uint32_t NUM_KV_SLOTS = 3;
+// The cache hint of the decode raw KV gathers (see issue_raw_gathers)
+static constexpr int64_t RAW_GATHER_CACHE_HINT = (int64_t)(BALANCED ? TMA::CacheHintSm90::EVICT_LAST : TMA::CacheHintSm90::EVICT_FIRST);
 static constexpr uint32_t NUM_INDICES_BUFS = 4;
 // Raw-gather barriers: an alternating pair, so two gather batches can be issued but not completed at the same
 // time: the front of block k+1 waits for the dequant warps to be past block k-1, the previous user of
