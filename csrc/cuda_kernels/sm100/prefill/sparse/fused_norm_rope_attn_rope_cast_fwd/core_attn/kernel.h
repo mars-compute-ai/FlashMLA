@@ -47,7 +47,7 @@ struct ParamsTemplate : Base {
     // CTA; sk_flags is zero between launches (each finisher resets the flag it consumed)
     uint32_t sk_num_ctas;
     uint32_t sk_blocks_per_token;
-    float* __restrict__ sk_o_accum;     // [sk_num_ctas][64 float4 per thread][128 threads] of float4: the unnormalized O
+    float* __restrict__ sk_o_accum;     // [sk_num_ctas][32 uint4 per thread][128 threads] of 8 bf16: the unnormalized O
     float2* __restrict__ sk_ml_accum;   // [sk_num_ctas][h_q]: (max in log2 units, row sum)
     uint32_t* __restrict__ sk_flags;    // [sk_num_ctas]: 1 once the CTA's helper part has stored
 };

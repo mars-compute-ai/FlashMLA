@@ -663,7 +663,7 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
             flags = get_stream_k_flags(q.get_device_index(), params.stream, num_sms);
         }
         if (flags != nullptr) {
-            sk_o_accum = torch::stable::new_empty(q, {num_sms, h_q * d_v}, ScalarType::Float);
+            sk_o_accum = torch::stable::new_empty(q, {num_sms, h_q * d_v}, ScalarType::BFloat16);
             sk_ml_accum = torch::stable::new_empty(q, {num_sms, h_q, 2}, ScalarType::Float);
             params.sk_num_ctas = num_sms;
             params.sk_blocks_per_token = blocks_per_token;

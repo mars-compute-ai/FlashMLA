@@ -812,18 +812,20 @@ void KernelBase<CONFIG, BALANCED_, STREAM_K_>::devfunc(const Params &params, con
             static_assert(EPILOGUE_TILE_SIZE == OUTPUT_SAVE_AS_SCALE_GRAN, "one tile = one 32 B output store + one sf byte");
 
             // KernelStreamK: a thread's O is NUM_MMA_ATOMS * NUM_EPILOGUE_TILES_PER_ATOM tiles of 32 fp32, kept in the
-            // accumulator as float4 [tile * 8 + k][thread], so that a warp's accesses to one float4 index are contiguous
-            [[maybe_unused]] const float4 *helper_o = nullptr;
+            // accumulator in bf16 as uint4 (8 bf16) [tile * 4 + k][thread], so that a warp's accesses to one uint4 index are
+            // contiguous. bf16 halves the bytes the helper stores and the finisher reads; its rounding (2^-9) is far below
+            // the fp8 cast of the output (2^-4)
+            [[maybe_unused]] const uint4 *helper_o = nullptr;
             if constexpr (STREAM_K) {
                 static_assert(EPILOGUE_TILES_AHEAD == 0, "the merge below is written for the per-tile epilogue loop");
                 static constexpr uint32_t NUM_SK_TILES = NUM_MMA_ATOMS * NUM_EPILOGUE_TILES_PER_ATOM;
-                static constexpr uint32_t NUM_SK_FLOAT4_PER_TILE = EPILOGUE_TILE_SIZE / 4;
-                static constexpr uint32_t NUM_SK_FLOAT4 = NUM_SK_TILES * NUM_SK_FLOAT4_PER_TILE * 128;
-                static_assert(NUM_SK_FLOAT4 * sizeof(float4) <= sizeof(smem.kv_slots));
+                static constexpr uint32_t NUM_SK_UINT4_PER_TILE = EPILOGUE_TILE_SIZE / 8;
+                static constexpr uint32_t NUM_SK_UINT4 = NUM_SK_TILES * NUM_SK_UINT4_PER_TILE * 128;
+                static_assert(NUM_SK_UINT4 * sizeof(uint4) <= sizeof(smem.kv_slots));
                 if (cur_job.sk_role == SK_HELPER) {
                     // Store the unnormalized O and (mi, li), then raise the flag. tO_empty follows the last TMEM load as in
                     // the stock loop, so the next job's first SV does not wait for the stores
-                    float4 *dst = (float4*)params.sk_o_accum + (size_t)blockIdx.x * NUM_SK_FLOAT4 + idx_in_warpgroup;
+                    uint4 *dst = (uint4*)params.sk_o_accum + (size_t)blockIdx.x * NUM_SK_UINT4 + idx_in_warpgroup;
                     CUTE_NO_UNROLL
                     for (uint32_t t = 0; t < NUM_SK_TILES; ++t) {
                         float output[EPILOGUE_TILE_SIZE];
@@ -836,8 +838,14 @@ void KernelBase<CONFIG, BALANCED_, STREAM_K_>::devfunc(const Params &params, con
                             }
                         }
                         CUTE_UNROLL
-                        for (uint32_t k = 0; k < NUM_SK_FLOAT4_PER_TILE; ++k) {
-                            __stcg(dst + (t * NUM_SK_FLOAT4_PER_TILE + k) * 128, *(const float4*)(output + k * 4));
+                        for (uint32_t k = 0; k < NUM_SK_UINT4_PER_TILE; ++k) {
+                            uint4 packed;
+                            nv_bfloat162 *packed_bf16 = (nv_bfloat162*)&packed;
+                            CUTE_UNROLL
+                            for (uint32_t j = 0; j < 4; ++j) {
+                                packed_bf16[j] = __float22bfloat162_rn(*(const float2*)(output + k * 8 + j * 2));
+                            }
+                            __stcg(dst + (t * NUM_SK_UINT4_PER_TILE + k) * 128, packed);
                         }
                     }
                     if (idx_in_warpgroup < H_Q_PER_CTA) {
@@ -854,10 +862,10 @@ void KernelBase<CONFIG, BALANCED_, STREAM_K_>::devfunc(const Params &params, con
                     // tO_full follows the job's last SV and a finisher part is the CTA's last job, so no KV slot is read or
                     // written any more: the helper's O is copied into the slots with all of a thread's cp.async in flight
                     // at once, and each tile below reads its part from shared memory
-                    const float4 *src = (const float4*)params.sk_o_accum + (size_t)(blockIdx.x - 1) * NUM_SK_FLOAT4 + idx_in_warpgroup;
-                    float4 *dst = (float4*)smem.kv_slots[0] + idx_in_warpgroup;
+                    const uint4 *src = (const uint4*)params.sk_o_accum + (size_t)(blockIdx.x - 1) * NUM_SK_UINT4 + idx_in_warpgroup;
+                    uint4 *dst = (uint4*)smem.kv_slots[0] + idx_in_warpgroup;
                     CUTE_UNROLL
-                    for (uint32_t i = 0; i < NUM_SK_TILES * NUM_SK_FLOAT4_PER_TILE; ++i) {
+                    for (uint32_t i = 0; i < NUM_SK_TILES * NUM_SK_UINT4_PER_TILE; ++i) {
                         const uint32_t dst_addr = (uint32_t)__cvta_generic_to_shared(dst + i * 128);
                         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst_addr), "l"(src + i * 128) : "memory");
                     }
@@ -1035,12 +1043,15 @@ void KernelBase<CONFIG, BALANCED_, STREAM_K_>::devfunc(const Params &params, con
                         if (cur_job.sk_role == SK_FINISHER) {
                             const uint32_t t = mma_atom_idx * NUM_EPILOGUE_TILES_PER_ATOM + epilogue_tile_idx_in_atom;
                             CUTE_UNROLL
-                            for (uint32_t k = 0; k < EPILOGUE_TILE_SIZE / 4; ++k) {
-                                const float4 v = helper_o[(t * (EPILOGUE_TILE_SIZE / 4) + k) * 128];
-                                output[k * 4 + 0] = fmaf(helper_weight, v.x, output[k * 4 + 0] * own_weight);
-                                output[k * 4 + 1] = fmaf(helper_weight, v.y, output[k * 4 + 1] * own_weight);
-                                output[k * 4 + 2] = fmaf(helper_weight, v.z, output[k * 4 + 2] * own_weight);
-                                output[k * 4 + 3] = fmaf(helper_weight, v.w, output[k * 4 + 3] * own_weight);
+                            for (uint32_t k = 0; k < EPILOGUE_TILE_SIZE / 8; ++k) {
+                                const uint4 packed = helper_o[(t * (EPILOGUE_TILE_SIZE / 8) + k) * 128];
+                                const nv_bfloat162 *packed_bf16 = (const nv_bfloat162*)&packed;
+                                CUTE_UNROLL
+                                for (uint32_t j = 0; j < 4; ++j) {
+                                    const float2 v = __bfloat1622float2(packed_bf16[j]);
+                                    output[k * 8 + j * 2 + 0] = fmaf(helper_weight, v.x, output[k * 8 + j * 2 + 0] * own_weight);
+                                    output[k * 8 + j * 2 + 1] = fmaf(helper_weight, v.y, output[k * 8 + j * 2 + 1] * own_weight);
+                                }
                             }
                             reduce_result_by_tmem_ld = get_max<EPILOGUE_TILE_SIZE, true>(output);
                         }
