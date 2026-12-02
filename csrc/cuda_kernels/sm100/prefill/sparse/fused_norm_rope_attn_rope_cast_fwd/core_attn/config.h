@@ -170,8 +170,7 @@ static_assert(!IS_DECODE || !IS_2CTA || B_TOPK / 4 * RAW_KV_GROUP_BYTES <= SCALE
 // squares) is kept small there, which adds some latency to each job: loops rolled, sums read back from TMEM.
 // Prefill's code fits in the cache, and its per-job code is on the critical path between jobs, so it takes the
 // unrolled forms
-// KernelBalanced trades that cache space for an epilogue that loads O ahead (EPILOGUE_TILES_AHEAD)
-static constexpr bool COMPACT_PER_JOB_CODE = IS_DECODE && !BALANCED;
+static constexpr bool COMPACT_PER_JOB_CODE = IS_DECODE;
 
 // Registers per thread of each warpgroup.
 // Decode's WG1 dequantizes a KV block in registers and needs 128. The prefill KV producer issues TMA gathers and uses
@@ -221,8 +220,7 @@ static constexpr uint32_t NUM_EPILOGUE_TILES = D_VO / FOLD_FACTOR / O_QUANT_TILE
 // load, conversion and stores per iteration. The 2-CTA prefill kernels use 0. Their first SV of a job waits on the softmax's
 // first S, and S is published later than tO_empty, so an earlier tO_empty does not start the SV earlier, while the stores the
 // pipeline concentrates into a shorter time delay that softmax block
-// KernelBalanced (decode, 184 WG0 registers) loads 2 tiles ahead
-static constexpr uint32_t EPILOGUE_TILES_AHEAD = WIDE_WG0 ? std::min(6u, NUM_EPILOGUE_TILES) : BALANCED ? std::min(2u, NUM_EPILOGUE_TILES) : 0;
+static constexpr uint32_t EPILOGUE_TILES_AHEAD = WIDE_WG0 ? std::min(6u, NUM_EPILOGUE_TILES) : 0;
 
 static constexpr uint32_t NUM_KV_SLOTS = 3;
 static constexpr uint32_t NUM_INDICES_BUFS = 4;
