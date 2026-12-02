@@ -357,9 +357,9 @@ __device__ __forceinline__ void issue_raw_gathers(
     }
 }
 
-template<Config CONFIG>
+template<Config CONFIG, bool BALANCED_>
 __device__ __forceinline__
-void Kernel<CONFIG>::devfunc(const Params &params, const TMAParams &tma_params, const AuxParams &aux_params) {
+void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParams &tma_params, const AuxParams &aux_params) {
 #ifdef KERUTILS_ENABLE_SM100A
     const uint32_t cta_idx = IS_2CTA ? blockIdx.x % 2 : 0;
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
@@ -435,6 +435,13 @@ void Kernel<CONFIG>::devfunc(const Params &params, const TMAParams &tma_params, 
         ku::barrier_cluster_wait_acquire();
     } else {
         __syncthreads();
+    }
+
+    if constexpr (BALANCED) {
+        // The prologue above touches only shared memory, TMEM and the kernel parameters, so it overlaps the
+        // previous kernel; every global access below waits for that kernel to finish
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     }
 
     struct OuterloopArgs {
@@ -1506,7 +1513,7 @@ void Kernel<CONFIG>::devfunc(const Params &params, const TMAParams &tma_params, 
                 } while (cur_job.is_valid);
             };
             // Both CTAs of a cluster hold their half of the token's dims, so one instantiation of DequantRows serves both
-            DequantRows<Kernel, 0> dq_rows(smem, local_warp_idx, lane_idx, cta_idx);
+            DequantRows<KernelBase, 0> dq_rows(smem, local_warp_idx, lane_idx, cta_idx);
             run_dequant_warps(dq_rows);
         } else {
             // KV Producer (prefill): gathers the whole bf16 KV block via TMA gather4
@@ -1587,8 +1594,9 @@ fwd_kernel(__grid_constant__ const typename Kernel::Params params, __grid_consta
 }
 
 
-template<Config CONFIG>
-void Kernel<CONFIG>::run(const Params &params) {
+template<Config CONFIG, bool BALANCED_>
+template<typename Self>
+void KernelBase<CONFIG, BALANCED_>::run(const Params &params) {
     KU_ASSERT(params.h_q == H_Q);
     KU_ASSERT(params.h_kv == 1);
     KU_ASSERT(params.d_qk == D_QK);
@@ -1658,7 +1666,7 @@ void Kernel<CONFIG>::run(const Params &params) {
         aux_params.fast_divmod_extra_page_block_size = cutlass::FastDivmod(params.extra_kv != nullptr ? params.extra_page_block_size : 1);
     }
 
-    auto kernel = &fwd_kernel<Kernel>;
+    auto kernel = &fwd_kernel<Self>;
     constexpr size_t smem_size = sizeof(SharedMemoryPlan);
     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 
@@ -1669,16 +1677,30 @@ void Kernel<CONFIG>::run(const Params &params) {
         smem_size,
         params.stream
     };
-    KU_CUTLASS_CHECK(cutlass::launch_kernel_on_cluster(
-        launch_params, (void*)kernel, params, tma_params, aux_params
-    ));
+    if constexpr (BALANCED) {
+        void *kernel_params[] = {(void*)&params, (void*)&tma_params, (void*)&aux_params};
+        KU_CUTLASS_CHECK(cutlass::ClusterLauncher::launch(
+            launch_params.grid_dims, launch_params.cluster_dims, launch_params.block_dims, smem_size, params.stream,
+            (void*)kernel, kernel_params, /*launch_with_pdl=*/true
+        ));
+    } else {
+        KU_CUTLASS_CHECK(cutlass::launch_kernel_on_cluster(
+            launch_params, (void*)kernel, params, tma_params, aux_params
+        ));
+    }
 }
 
 
 template<Config CONFIG>
 void run_fused_norm_rope_attn_rope_cast_fwd_kernel(const ParamT<CONFIG.FWD_MODE>& params) {
     using KernelType = Kernel<CONFIG>;
-    KernelType::run(params);
+    KernelType::template run<KernelType>(params);
+}
+
+template<Config CONFIG>
+void run_fused_norm_rope_attn_rope_cast_decode_balanced_kernel(const ParamT<CONFIG.FWD_MODE>& params) {
+    using KernelType = KernelBalanced<CONFIG>;
+    KernelType::template run<KernelType>(params);
 }
 
 

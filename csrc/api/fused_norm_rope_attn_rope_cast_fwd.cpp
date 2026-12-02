@@ -309,7 +309,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     int64_t num_per_channels,
     bool use_tma_aligned_col_major_sf,
     bool round_sf,
-    bool use_packed_ue8m0
+    bool use_packed_ue8m0,
+    bool balanced   // CUDA, h_q = 64 with an fp4 extra KV cache: run KernelBalanced (see core_attn/config.h); ignored otherwise
 ) {
     const float sm_scale = static_cast<float>(sm_scale_fp64);   // the canonical API's float parameter, see csrc/api/common.h
     const float rms_norm_eps = static_cast<float>(rms_norm_eps_fp64);   // likewise, see csrc/api/common.h
@@ -620,7 +621,12 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     DISPATCH_NUM_HEADS(h_q, H_Q, ([&]() {
         DISPATCH_BOOLEAN_FLAG(enable_q_norm, ENABLE_Q_NORM, ([&]() {
             if (extra_model_type == ModelType::V41_FP4) {
-                sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41_FP4, H_Q, ENABLE_Q_NORM}>(params);
+                static constexpr Config CONFIG = {SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41_FP4, H_Q, ENABLE_Q_NORM};
+                if (balanced && H_Q == 64) {
+                    sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_decode_balanced_kernel<CONFIG>(params);
+                } else {
+                    sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<CONFIG>(params);
+                }
             } else {
                 sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41, H_Q, ENABLE_Q_NORM}>(params);
             }

@@ -83,8 +83,12 @@ namespace sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
 using namespace cute;
 
-template<Config CONFIG>
-struct Kernel {
+// The kernel body, shared by the stock kernel (Kernel) and the decode variant that balances its last wave
+// and overlaps its launch with the previous kernel (KernelBalanced)
+template<Config CONFIG, bool BALANCED_>
+struct KernelBase {
+
+static constexpr bool BALANCED = BALANCED_;
 
 static constexpr SparseAttnFwdMode FWD_MODE = CONFIG.FWD_MODE;
 static constexpr ModelType MODEL_TYPE = CONFIG.MODEL_TYPE;
@@ -351,8 +355,19 @@ struct barrier_ids {
 static __device__ __forceinline__ void
 devfunc(const Params &params, const TMAParams &tma_params, const AuxParams &aux_params);
 
+// Self is the derived type the kernel is instantiated for, so the stock kernel keeps its symbol
+template<typename Self>
 static void run(const Params &params);
 
+};
+
+template<Config CONFIG>
+struct Kernel : KernelBase<CONFIG, false> {};
+
+// Decode only: launched with programmatic dependent launch, so its prologue overlaps the previous kernel
+template<Config CONFIG>
+struct KernelBalanced : KernelBase<CONFIG, true> {
+    static_assert(is_decode_v<CONFIG.FWD_MODE>);
 };
 
 }
