@@ -148,7 +148,9 @@ def decode(
         extra_indices_in_kvcache: optional, [s_q, extra_topk], int32. Indices into the extra KV cache
         extra_topk_length: optional, [s_q], int32. Actual valid extra topk count of the request
         balanced: bool. On CUDA with h_q = 64 and an fp4 extra KV cache, run the variant launched with
-            programmatic dependent launch, whose prologue overlaps the previous kernel. Ignored otherwise
+            programmatic dependent launch, whose prologue overlaps the previous kernel, and which splits the KV
+            of the tokens of a partly filled last wave across several CTAs. A split token's outputs match the
+            stock kernel's within the tolerance of a different reduction order. Ignored otherwise
 
     Returns:
         - out_fp8: [s_q, n_wv_group, wv_group_size * d_v], fp8_e4m3, quantized attention result (wv_group_size = h_q / n_wv_group)
