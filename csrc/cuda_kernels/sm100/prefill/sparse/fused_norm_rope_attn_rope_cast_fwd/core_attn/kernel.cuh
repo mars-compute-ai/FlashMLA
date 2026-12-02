@@ -557,7 +557,9 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
             cached_sin[0] = -cached_sin[1];
         };
 
-        auto load_q_and_save_to_tmem = [&](const OuterloopArgs &cur_job) {
+        // GROUP_LOADS selects the grouped Q load (see GROUP_Q_LOADS below); KernelBalanced loads the first job's Q in one
+        // burst, since no job of the CTA is running yet whose shared-memory traffic the grouping would protect
+        auto load_q_and_save_to_tmem = [&]<bool GROUP_LOADS = GROUP_Q_LOADS>(const OuterloopArgs &cur_job) {
             // A thread holds the K-view of one rail for its head: D_QK / NUM_MRGEMM_RAILS bf16
             static constexpr uint32_t NUM_CACHED_Q_BF16_PER_THREAD = D_QK / NUM_MRGEMM_RAILS;
             static constexpr uint32_t NUM_BF16_PER_LOAD = 256 / 16; // LDG 256
@@ -591,12 +593,12 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
                     uint32_t h_q_idx = cta_idx * H_Q_PER_CTA + idx_in_warpgroup % H_Q_PER_CTA;
                     uint32_t d_q_idx = tile_idx * TILE_SIZE + i * NUM_BF16_PER_LOAD;
                     KU_LDG_256(
-                        q_token_base + h_q_idx * NUM_BF16_PER_LOAD + d_q_idx * H_Q + (GROUP_Q_LOADS ? q_load_dep : 0u), // always 0
+                        q_token_base + h_q_idx * NUM_BF16_PER_LOAD + d_q_idx * H_Q + (GROUP_LOADS ? q_load_dep : 0u), // always 0
                         cached_q + local_tile_idx * TILE_SIZE + i * NUM_BF16_PER_LOAD,
                         ".nc", "no_allocate", "evict_first", "256B"
                     );
                 }
-                if constexpr (GROUP_Q_LOADS) {
+                if constexpr (GROUP_LOADS) {
                     uint32_t tile_words = 0;
                     CUTE_UNROLL
                     for (uint32_t i = 0; i < TILE_SIZE / NUM_BF16_PER_LOAD; ++i) {
@@ -875,7 +877,11 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
         };
 
         OuterloopArgs cur_job = get_first_job();
-        load_q_and_save_to_tmem(cur_job);
+        if constexpr (BALANCED) {
+            load_q_and_save_to_tmem.template operator()<false>(cur_job);
+        } else {
+            load_q_and_save_to_tmem(cur_job);
+        }
         do {
             OuterloopArgs next_job = get_next_job(cur_job);
             shift_cached_cos_and_cached_sin();
