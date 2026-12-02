@@ -23,6 +23,30 @@ using DecodeParams = ascend::prefill::sparse_fwd::ParamT<SparseAttnFwdMode::Deco
 
 #endif
 
+#ifdef FLASH_MLA_IS_BUILD_ON_CUDA
+// The helper flags of KernelStreamK, one buffer per device, zeroed once: each finisher resets the flag it consumed, so the
+// buffer is zero between launches. Launches that share it must not overlap, as on one stream. Returns nullptr when the
+// buffer would first be allocated during stream capture
+static uint32_t* get_stream_k_flags(int device, cudaStream_t stream, uint32_t count) {
+    static constexpr uint32_t CAPACITY = 1024;
+    static constexpr int MAX_DEVICES = 64;
+    static uint32_t* flags[MAX_DEVICES] = {};
+    if (count > CAPACITY || device >= MAX_DEVICES) {
+        return nullptr;
+    }
+    if (flags[device] == nullptr) {
+        cudaStreamCaptureStatus capture_status;
+        STD_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+        if (capture_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        STD_CUDA_CHECK(cudaMalloc(&flags[device], CAPACITY * sizeof(uint32_t)));
+        STD_CUDA_CHECK(cudaMemset(flags[device], 0, CAPACITY * sizeof(uint32_t)));
+    }
+    return flags[device];
+}
+#endif
+
 static Tensor allocate_scale_factor(uint32_t batch_size, uint32_t hidden_dim, uint32_t scale_gran, const Tensor &like, std::optional<uint32_t> extra_dim = std::nullopt) {
     // Allocate a scale factor tensor, which should have shape ([extra_dim], batch_size, hidden_dim / (scale_gran*SCALE_PACK_SIZE))
     // Meet DeepGEMM's SF requirement under use_tma_aligned_col_major_sf == True, round_sf == True, and use_packed_ue8m0 == True
@@ -310,7 +334,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     bool use_tma_aligned_col_major_sf,
     bool round_sf,
     bool use_packed_ue8m0,
-    bool balanced   // CUDA, h_q = 64 with an fp4 extra KV cache: run KernelBalanced (see core_attn/config.h); ignored otherwise
+    bool balanced,  // CUDA, h_q = 64 with an fp4 extra KV cache: run KernelBalanced (see core_attn/config.h); ignored otherwise
+    bool stream_k   // CUDA, h_q = 64 with an fp4 extra KV cache: run KernelStreamK where it shortens the launch; takes precedence over `balanced`
 ) {
     const float sm_scale = static_cast<float>(sm_scale_fp64);   // the canonical API's float parameter, see csrc/api/common.h
     const float rms_norm_eps = static_cast<float>(rms_norm_eps_fp64);   // likewise, see csrc/api/common.h
@@ -618,11 +643,44 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
         (uint32_t)int64_stride_to_int(out_sf.stride(2))
     };
 
+    // KernelStreamK: one CTA per SM, each over an equal range of the s_q * blocks_per_token (token, KV block) units. It
+    // pays where the stock kernel's last wave of one-token jobs is partly empty: it runs ceil(units / SMs) blocks per CTA
+    // where the stock kernel runs ceil(s_q / SMs) * blocks_per_token, and a cut token costs about a job's fixed time
+    // and a merge, about MIN_SAVED_BLOCKS blocks. With s_q > SMs every range holds at least one token's blocks, so a
+    // token is cut at most once (see core_attn/config.h)
+    Tensor sk_o_accum, sk_ml_accum;
+    bool use_stream_k = false;
+    if (stream_k && h_q == 64 && extra_model_type == ModelType::V41_FP4 && extra_topk > 0) {
+        static constexpr int B_TOPK = 64;
+        static constexpr int MIN_SAVED_BLOCKS = 3;
+        const int num_sms = get_num_sms();
+        const int blocks_per_token = (topk + extra_topk + B_TOPK - 1) / B_TOPK;
+        const int64_t num_units = (int64_t)s_q * blocks_per_token;
+        const int64_t stock_blocks = (int64_t)((s_q + num_sms - 1) / num_sms) * blocks_per_token;
+        const int64_t stream_k_blocks = (num_units + num_sms - 1) / num_sms;
+        uint32_t *flags = nullptr;
+        if (s_q > num_sms && stock_blocks - stream_k_blocks >= MIN_SAVED_BLOCKS) {
+            flags = get_stream_k_flags(q.get_device_index(), params.stream, num_sms);
+        }
+        if (flags != nullptr) {
+            sk_o_accum = torch::stable::new_empty(q, {num_sms, h_q * d_v}, ScalarType::Float);
+            sk_ml_accum = torch::stable::new_empty(q, {num_sms, h_q, 2}, ScalarType::Float);
+            params.sk_num_ctas = num_sms;
+            params.sk_blocks_per_token = blocks_per_token;
+            params.sk_o_accum = (float*)sk_o_accum.data_ptr();
+            params.sk_ml_accum = (float2*)sk_ml_accum.data_ptr();
+            params.sk_flags = flags;
+            use_stream_k = true;
+        }
+    }
+
     DISPATCH_NUM_HEADS(h_q, H_Q, ([&]() {
         DISPATCH_BOOLEAN_FLAG(enable_q_norm, ENABLE_Q_NORM, ([&]() {
             if (extra_model_type == ModelType::V41_FP4) {
                 static constexpr Config CONFIG = {SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41_FP4, H_Q, ENABLE_Q_NORM};
-                if (balanced && H_Q == 64) {
+                if (use_stream_k && H_Q == 64) {
+                    sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_decode_stream_k_kernel<CONFIG>(params);
+                } else if (balanced && H_Q == 64) {
                     sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_decode_balanced_kernel<CONFIG>(params);
                 } else {
                     sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<CONFIG>(params);

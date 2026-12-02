@@ -69,6 +69,9 @@ CUDA_KERNEL_SOURCES = [
     # The decode variant that balances the last wave (h64 on the fp4 extra cache, with and without q norm)
     *[f"csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41fp4_h64_decode_{norm}_balanced.cu"
       for norm in ("norm", "nonorm")],
+    # The decode variant that cuts the launch's (token, KV block) units into equal per-CTA ranges (same configs)
+    *[f"csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41fp4_h64_decode_{norm}_stream_k.cu"
+      for norm in ("norm", "nonorm")],
     "csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/permute_q_b_proj/kernel.cu",
     "csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/permute_wv_proj/kernel.cu",
 ]

@@ -42,6 +42,14 @@ struct ParamsTemplate : Base {
     fp8_e4m3* __restrict__ out_fp8; // [s_q, n_wv_group, wv_group_size * d_v]
     uint32_t* __restrict__ out_sf;   // [s_q, n_wv_group, (wv_group_size*d_v) / 32 / 4], contiguous on the first (s_q) dim
     uint32_t stride_out_sf_wv_group, stride_out_sf_head_dim;
+
+    // Decode, KernelStreamK only (zero otherwise); see core_attn/config.h. A helper part stores into the slot of its
+    // CTA; sk_flags is zero between launches (each finisher resets the flag it consumed)
+    uint32_t sk_num_ctas;
+    uint32_t sk_blocks_per_token;
+    float* __restrict__ sk_o_accum;     // [sk_num_ctas][64 float4 per thread][128 threads] of float4: the unnormalized O
+    float2* __restrict__ sk_ml_accum;   // [sk_num_ctas][h_q]: (max in log2 units, row sum)
+    uint32_t* __restrict__ sk_flags;    // [sk_num_ctas]: 1 once the CTA's helper part has stored
 };
 
 template<SparseAttnFwdMode FWD_MODE>
@@ -53,5 +61,9 @@ void run_fused_norm_rope_attn_rope_cast_fwd_kernel(const ParamT<CONFIG.FWD_MODE>
 // Decode only: the variant of KernelBalanced (see config.h); instantiated for the h64 kernels on the fp4 extra cache
 template<Config CONFIG>
 void run_fused_norm_rope_attn_rope_cast_decode_balanced_kernel(const ParamT<CONFIG.FWD_MODE>& params);
+
+// Decode only: KernelStreamK (see config.h); instantiated for the h64 kernels on the fp4 extra cache
+template<Config CONFIG>
+void run_fused_norm_rope_attn_rope_cast_decode_stream_k_kernel(const ParamT<CONFIG.FWD_MODE>& params);
 
 }

@@ -83,12 +83,14 @@ namespace sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
 using namespace cute;
 
-// The kernel body, shared by the stock kernel (Kernel) and the decode variant that balances its last wave
-// and overlaps its launch with the previous kernel (KernelBalanced)
-template<Config CONFIG, bool BALANCED_>
+// The kernel body, shared by the stock kernel (Kernel), the decode variant that balances its last wave
+// and overlaps its launch with the previous kernel (KernelBalanced), and the decode variant that cuts the launch's
+// (token, KV block) units into equal per-CTA ranges (KernelStreamK)
+template<Config CONFIG, bool BALANCED_, bool STREAM_K_>
 struct KernelBase {
 
 static constexpr bool BALANCED = BALANCED_;
+static constexpr bool STREAM_K = STREAM_K_;
 
 static constexpr SparseAttnFwdMode FWD_MODE = CONFIG.FWD_MODE;
 static constexpr ModelType MODEL_TYPE = CONFIG.MODEL_TYPE;
@@ -99,6 +101,7 @@ using Params = ParamT<FWD_MODE>;
 
 static_assert(FWD_MODE == SparseAttnFwdMode::Prefill || FWD_MODE == SparseAttnFwdMode::Decode);
 static_assert(H_Q == 64 || H_Q == 128);
+static_assert(!STREAM_K || (is_decode_v<FWD_MODE> && H_Q == 64 && !BALANCED));
 
 static constexpr bool IS_DECODE = is_decode_v<FWD_MODE>;
 
@@ -362,12 +365,22 @@ static void run(const Params &params);
 };
 
 template<Config CONFIG>
-struct Kernel : KernelBase<CONFIG, false> {};
+struct Kernel : KernelBase<CONFIG, false, false> {};
 
 // Decode only: launched with programmatic dependent launch, so its prologue overlaps the previous kernel
 template<Config CONFIG>
-struct KernelBalanced : KernelBase<CONFIG, true> {
+struct KernelBalanced : KernelBase<CONFIG, true, false> {
     static_assert(is_decode_v<CONFIG.FWD_MODE>);
 };
+
+// Decode only (h64): the s_q * sk_blocks_per_token (token, KV block) units of the launch, in token-major order, are cut
+// into sk_num_ctas equal ranges, one per CTA, without CLC. The host makes every range at least one token long, so a token
+// is cut at most once, between two neighbouring CTAs: the lower one runs the token's head (the helper part), stores its
+// unnormalized O and (max, sum), and raises its flag; the higher one runs the tail (the finisher part), merges the
+// helper's O into its own and runs the epilogue. Each CTA runs its helper part first and its finisher part last, so a
+// helper's store is long done when its finisher reads it, and a finisher only ever waits for a lower CTA, which the
+// launch places no later than itself. Not launched with PDL
+template<Config CONFIG>
+struct KernelStreamK : KernelBase<CONFIG, false, true> {};
 
 }

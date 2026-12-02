@@ -357,9 +357,9 @@ __device__ __forceinline__ void issue_raw_gathers(
     }
 }
 
-template<Config CONFIG, bool BALANCED_>
+template<Config CONFIG, bool BALANCED_, bool STREAM_K_>
 __device__ __forceinline__
-void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParams &tma_params, const AuxParams &aux_params) {
+void KernelBase<CONFIG, BALANCED_, STREAM_K_>::devfunc(const Params &params, const TMAParams &tma_params, const AuxParams &aux_params) {
 #ifdef KERUTILS_ENABLE_SM100A
     const uint32_t cta_idx = IS_2CTA ? blockIdx.x % 2 : 0;
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
@@ -453,7 +453,17 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
         // Decoding only:
         uint32_t extra_topk_length;     // Number of valid extra-topk entries of the current request
         uint32_t num_orig_slots;        // Number of slots occupied by the orig KV in the unified slot space, i.e. slots < num_orig_slots come from `kv`/`indices` (will be set to -1 if we don't have so many valid indices) while the others come from `extra_kv`/`extra_indices`. 0xFFFFFFFF when there is no extra KV (so that every slot belongs to the orig KV)
+        // KernelStreamK only (zero otherwise). A part of a token is seen as a job of its own whose slots are the token's
+        // slots from a multiple of B_TOPK on: topk_length, extra_topk_length and num_orig_slots count from its first slot,
+        // which is entry orig_index_offset of the token's `indices` row or entry extra_index_offset of its `extra_indices` row
+        uint32_t local_job_idx;         // Index of the job among this CTA's jobs
+        uint32_t sk_role;               // SkRole
+        uint32_t orig_index_offset;
+        uint32_t extra_index_offset;
     };
+    // KernelStreamK: a whole token, the head of a token cut at the end of this CTA's range, or the tail of a token cut at
+    // its start
+    enum SkRole : uint32_t { SK_WHOLE = 0, SK_HELPER = 1, SK_FINISHER = 2 };
 
     auto _make_outer_loop_args = [&](uint32_t job_idx_mod_2, uint32_t cta_x_idx) -> OuterloopArgs {
         uint32_t s_q_idx = cta_x_idx / CLUSTER_SIZE;
@@ -501,10 +511,77 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
              : job.num_orig_slots - block_start;
     };
 
+    // KernelStreamK: job local_job_idx of this CTA's range (see config.h). Its jobs, in order: the helper part of the
+    // range's last token if the range ends inside a token, the whole tokens, then the finisher part of the range's first
+    // token if the range starts inside a token
+    auto make_stream_k_job = [&](uint32_t local_job_idx, uint32_t job_idx_mod_2) -> OuterloopArgs {
+        if constexpr (!STREAM_K) {
+            return OuterloopArgs {false};
+        } else {
+            const uint32_t blocks_per_token = params.sk_blocks_per_token;
+            const uint64_t num_units = (uint64_t)params.s_q * blocks_per_token;
+            const uint32_t range_begin = (uint32_t)(num_units * blockIdx.x / params.sk_num_ctas);
+            const uint32_t range_end = (uint32_t)(num_units * (blockIdx.x + 1) / params.sk_num_ctas);
+            const uint32_t first_token = range_begin / blocks_per_token;
+            const uint32_t last_token = (range_end - 1) / blocks_per_token;
+            const bool has_finisher = range_begin % blocks_per_token != 0;
+            const bool has_helper = range_end % blocks_per_token != 0;
+            const uint32_t num_jobs = last_token - first_token + 1;
+            if (local_job_idx >= num_jobs) {
+                return OuterloopArgs {false};
+            }
+            uint32_t s_q_idx, role, first_block, end_block;
+            if (has_helper && local_job_idx == 0) {
+                s_q_idx = last_token;
+                role = SK_HELPER;
+                first_block = 0;
+                end_block = range_end % blocks_per_token;
+            } else if (has_finisher && local_job_idx + 1 == num_jobs) {
+                s_q_idx = first_token;
+                role = SK_FINISHER;
+                first_block = range_begin % blocks_per_token;
+                end_block = blocks_per_token;
+            } else {
+                s_q_idx = first_token + (has_finisher ? 1 : 0) + local_job_idx - (has_helper ? 1 : 0);
+                role = SK_WHOLE;
+                first_block = 0;
+                end_block = blocks_per_token;
+            }
+            // The host runs KernelStreamK only with an extra cache, whose orig slots always use the full topk
+            const uint32_t topk = (uint32_t)params.topk;
+            const uint32_t topk_length = params.topk_length ? (uint32_t)__ldg(params.topk_length + s_q_idx) : topk;
+            const uint32_t extra_topk_length = params.extra_topk_length ? (uint32_t)__ldg(params.extra_topk_length + s_q_idx) : (uint32_t)params.extra_topk;
+            const uint32_t num_valid_blocks = std::max(ku::ceil_div(topk + extra_topk_length, (uint32_t)B_TOPK), 1u);
+            const uint32_t first_slot = first_block * B_TOPK;
+            const uint32_t extra_index_offset = first_slot > topk ? first_slot - topk : 0u;
+            // A part past the token's valid slots still runs one block, every slot of it masked
+            const uint32_t num_kv_blocks = first_block < num_valid_blocks ? std::min(end_block, num_valid_blocks) - first_block : 1u;
+            return {
+                true,
+                s_q_idx,
+                job_idx_mod_2,
+                topk_length > first_slot ? topk_length - first_slot : 0u,
+                num_kv_blocks,
+                extra_topk_length > extra_index_offset ? extra_topk_length - extra_index_offset : 0u,
+                topk > first_slot ? topk - first_slot : 0u,
+                local_job_idx,
+                role,
+                std::min(first_slot, topk),
+                extra_index_offset
+            };
+        }
+    };
+
     auto get_first_job = [&]() -> OuterloopArgs {
+        if constexpr (STREAM_K) {
+            return make_stream_k_job(0, 0);
+        }
         return _make_outer_loop_args(0, blockIdx.x);
     };
     auto get_next_job = [&](const OuterloopArgs &cur_args) -> OuterloopArgs {
+        if constexpr (STREAM_K) {
+            return make_stream_k_job(cur_args.local_job_idx + 1, cur_args.job_idx_mod_2 ^ 1);
+        }
         smem.bar_clc_full.wait(cur_args.job_idx_mod_2);
         ku::CLCResult next_cta0_idx = ku::get_clc_query_response<true>(smem.clc_response_obj);
         arrive_on_cta0_barrier(smem.bar_clc_empty);
@@ -674,7 +751,44 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
             float li = smem.rowwise_li_buf[idx_in_warpgroup] + smem.rowwise_li_buf[idx_in_warpgroup ^ 64];
             smem.bar_li_mi_empty.arrive();
 
-            if (idx_in_warpgroup < H_Q_PER_CTA) {
+            // KernelStreamK: a finisher part waits for its helper (the CTA before it, which ran the token's head as its
+            // first job, long done) and merges the helper's (mi, li) into its own here, and the helper's O into each tile
+            // below, with the weights of the common max
+            [[maybe_unused]] float own_weight = 1.0f, helper_weight = 0.0f;
+            if constexpr (STREAM_K) {
+                if (cur_job.sk_role == SK_FINISHER) {
+                    uint32_t *helper_flag = params.sk_flags + blockIdx.x - 1;
+                    if (idx_in_warpgroup == 0) {
+                        while (true) {
+                            uint32_t ready;
+                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(ready) : "l"(helper_flag) : "memory");
+                            if (ready != 0) {
+                                break;
+                            }
+                            __nanosleep(32);
+                        }
+                        *(volatile uint32_t*)helper_flag = 0;   // zero again for the next launch
+                    }
+                    NamedBarrier::arrive_and_wait(128, barrier_ids::WG0_SYNC);
+                    __threadfence();
+                    const float2 helper_ml = __ldcg(params.sk_ml_accum + (blockIdx.x - 1) * H_Q + idx_in_warpgroup % H_Q_PER_CTA);
+                    const float max_mi = max(mi, helper_ml.x);
+                    if (max_mi != -CUDART_INF_F) {
+                        own_weight = exp2f(mi - max_mi);
+                        helper_weight = exp2f(helper_ml.x - max_mi);
+                    } else {
+                        own_weight = 0.0f;
+                    }
+                    li = fmaf(helper_weight, helper_ml.y, own_weight * li);
+                    mi = max_mi;
+                }
+            }
+
+            bool writes_lse = idx_in_warpgroup < H_Q_PER_CTA;
+            if constexpr (STREAM_K) {
+                writes_lse &= cur_job.sk_role != SK_HELPER;     // a cut token's lse is written by its finisher
+            }
+            if (writes_lse) {
                 uint32_t global_index = cur_job.s_q_idx * H_Q + cta_idx * H_Q_PER_CTA + idx_in_warpgroup;
                 float cur_lse = fmaf(mi, CUDART_LN2_F, logf(li));
                 cur_lse = cur_lse == -CUDART_INF_F ? +CUDART_INF_F : cur_lse;
@@ -696,6 +810,61 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
             // Since the weight is per-32 scaled and deep_gemm.einsum requires A and B to have the same scale granularity, the output sf is always stored in a per-32 scaled format, although it will be actually (numerically) per-128 scaled when num_per_channels is 128
             static constexpr uint32_t OUTPUT_SAVE_AS_SCALE_GRAN = 32;
             static_assert(EPILOGUE_TILE_SIZE == OUTPUT_SAVE_AS_SCALE_GRAN, "one tile = one 32 B output store + one sf byte");
+
+            // KernelStreamK: a thread's O is NUM_MMA_ATOMS * NUM_EPILOGUE_TILES_PER_ATOM tiles of 32 fp32, kept in the
+            // accumulator as float4 [tile * 8 + k][thread], so that a warp's accesses to one float4 index are contiguous
+            [[maybe_unused]] const float4 *helper_o = nullptr;
+            if constexpr (STREAM_K) {
+                static_assert(EPILOGUE_TILES_AHEAD == 0, "the merge below is written for the per-tile epilogue loop");
+                static constexpr uint32_t NUM_SK_TILES = NUM_MMA_ATOMS * NUM_EPILOGUE_TILES_PER_ATOM;
+                static constexpr uint32_t NUM_SK_FLOAT4_PER_TILE = EPILOGUE_TILE_SIZE / 4;
+                static constexpr uint32_t NUM_SK_FLOAT4 = NUM_SK_TILES * NUM_SK_FLOAT4_PER_TILE * 128;
+                static_assert(NUM_SK_FLOAT4 * sizeof(float4) <= sizeof(smem.kv_slots));
+                if (cur_job.sk_role == SK_HELPER) {
+                    // Store the unnormalized O and (mi, li), then raise the flag. tO_empty follows the last TMEM load as in
+                    // the stock loop, so the next job's first SV does not wait for the stores
+                    float4 *dst = (float4*)params.sk_o_accum + (size_t)blockIdx.x * NUM_SK_FLOAT4 + idx_in_warpgroup;
+                    CUTE_NO_UNROLL
+                    for (uint32_t t = 0; t < NUM_SK_TILES; ++t) {
+                        float output[EPILOGUE_TILE_SIZE];
+                        ku::tmem_ld_32dp32bNx<EPILOGUE_TILE_SIZE>(tmem_cols::O + t / NUM_EPILOGUE_TILES_PER_ATOM * NUM_O_TMEM_COLS_PER_ATOM + t % NUM_EPILOGUE_TILES_PER_ATOM * EPILOGUE_TILE_SIZE, output);
+                        cutlass::arch::fence_view_async_tmem_load();
+                        if (t + 1 == NUM_SK_TILES) {
+                            ku::tcgen05_before_thread_sync();
+                            if (!is_last_job) {
+                                arrive_on_cta0_barrier(smem.bar_tO_empty);
+                            }
+                        }
+                        CUTE_UNROLL
+                        for (uint32_t k = 0; k < NUM_SK_FLOAT4_PER_TILE; ++k) {
+                            __stcg(dst + (t * NUM_SK_FLOAT4_PER_TILE + k) * 128, *(const float4*)(output + k * 4));
+                        }
+                    }
+                    if (idx_in_warpgroup < H_Q_PER_CTA) {
+                        __stcg(params.sk_ml_accum + blockIdx.x * H_Q + idx_in_warpgroup, float2{mi, li});
+                    }
+                    __threadfence();
+                    NamedBarrier::arrive_and_wait(128, barrier_ids::WG0_SYNC);
+                    if (idx_in_warpgroup == 0) {
+                        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(params.sk_flags + blockIdx.x), "r"(1u) : "memory");
+                    }
+                    return;
+                }
+                if (cur_job.sk_role == SK_FINISHER) {
+                    // tO_full follows the job's last SV and a finisher part is the CTA's last job, so no KV slot is read or
+                    // written any more: the helper's O is copied into the slots with all of a thread's cp.async in flight
+                    // at once, and each tile below reads its part from shared memory
+                    const float4 *src = (const float4*)params.sk_o_accum + (size_t)(blockIdx.x - 1) * NUM_SK_FLOAT4 + idx_in_warpgroup;
+                    float4 *dst = (float4*)smem.kv_slots[0] + idx_in_warpgroup;
+                    CUTE_UNROLL
+                    for (uint32_t i = 0; i < NUM_SK_TILES * NUM_SK_FLOAT4_PER_TILE; ++i) {
+                        const uint32_t dst_addr = (uint32_t)__cvta_generic_to_shared(dst + i * 128);
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst_addr), "l"(src + i * 128) : "memory");
+                    }
+                    asm volatile("cp.async.commit_group;\ncp.async.wait_all;" ::: "memory");
+                    helper_o = dst;
+                }
+            }
 
             uint32_t head_idx = cta_idx*H_Q_PER_CTA + idx_in_warpgroup%H_Q_PER_CTA;
             uint32_t wv_group_idx = head_idx / WV_GROUP_SIZE;
@@ -862,6 +1031,20 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
                         ku::tmem_ld_32dp32bNx<EPILOGUE_TILE_SIZE>(tmem_col_base, output);
                     }
                     cutlass::arch::fence_view_async_tmem_load();
+                    if constexpr (STREAM_K) {
+                        if (cur_job.sk_role == SK_FINISHER) {
+                            const uint32_t t = mma_atom_idx * NUM_EPILOGUE_TILES_PER_ATOM + epilogue_tile_idx_in_atom;
+                            CUTE_UNROLL
+                            for (uint32_t k = 0; k < EPILOGUE_TILE_SIZE / 4; ++k) {
+                                const float4 v = helper_o[(t * (EPILOGUE_TILE_SIZE / 4) + k) * 128];
+                                output[k * 4 + 0] = fmaf(helper_weight, v.x, output[k * 4 + 0] * own_weight);
+                                output[k * 4 + 1] = fmaf(helper_weight, v.y, output[k * 4 + 1] * own_weight);
+                                output[k * 4 + 2] = fmaf(helper_weight, v.z, output[k * 4 + 2] * own_weight);
+                                output[k * 4 + 3] = fmaf(helper_weight, v.w, output[k * 4 + 3] * own_weight);
+                            }
+                            reduce_result_by_tmem_ld = get_max<EPILOGUE_TILE_SIZE, true>(output);
+                        }
+                    }
 
                     // Notify tO's emptiness
                     if (is_last_tile) {
@@ -1199,9 +1382,9 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
                 } while (cur_job.is_valid);
             }
         } else if (warp_idx == 9 && elect_one_sync()) {
-            // CLC warp
+            // CLC warp; KernelStreamK takes its jobs from its range and queries nothing
             bool phase = 0;
-            while (true) {
+            while (!STREAM_K) {
                 if (cta_idx == 0) {
                     smem.bar_clc_empty.wait(phase^1);
                     ku::issue_clc_query_multicast_cluster_all(smem.bar_clc_full, smem.clc_response_obj);
@@ -1269,6 +1452,10 @@ void KernelBase<CONFIG, BALANCED_>::devfunc(const Params &params, const TMAParam
                 } else {
                     int *indices_base = params.indices + (int64_t)cur_job.s_q_idx * params.stride_indices_s_q;
                     int *extra_indices_base = params.extra_indices + (int64_t)cur_job.s_q_idx * params.stride_extra_indices_s_q;
+                    if constexpr (STREAM_K) {
+                        indices_base += cur_job.orig_index_offset;
+                        extra_indices_base += cur_job.extra_index_offset;
+                    }
                     // The indices of a block are loaded one block ahead, into registers: the load is a global read
                     // with no shared-memory destination, so it needs neither the metadata buffer nor a barrier, and
                     // its DRAM round trip overlaps with this block's coordinate and scale arithmetic. Inside the
@@ -1600,9 +1787,9 @@ fwd_kernel(__grid_constant__ const typename Kernel::Params params, __grid_consta
 }
 
 
-template<Config CONFIG, bool BALANCED_>
+template<Config CONFIG, bool BALANCED_, bool STREAM_K_>
 template<typename Self>
-void KernelBase<CONFIG, BALANCED_>::run(const Params &params) {
+void KernelBase<CONFIG, BALANCED_, STREAM_K_>::run(const Params &params) {
     KU_ASSERT(params.h_q == H_Q);
     KU_ASSERT(params.h_kv == 1);
     KU_ASSERT(params.d_qk == D_QK);
@@ -1677,7 +1864,7 @@ void KernelBase<CONFIG, BALANCED_>::run(const Params &params) {
     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 
     cutlass::ClusterLaunchParams launch_params = {
-        dim3(params.s_q * CLUSTER_SIZE, 1, 1),
+        dim3((STREAM_K ? params.sk_num_ctas : params.s_q) * CLUSTER_SIZE, 1, 1),
         dim3(NUM_THREADS, 1, 1),
         dim3(CLUSTER_SIZE, 1, 1),
         smem_size,
@@ -1706,6 +1893,12 @@ void run_fused_norm_rope_attn_rope_cast_fwd_kernel(const ParamT<CONFIG.FWD_MODE>
 template<Config CONFIG>
 void run_fused_norm_rope_attn_rope_cast_decode_balanced_kernel(const ParamT<CONFIG.FWD_MODE>& params) {
     using KernelType = KernelBalanced<CONFIG>;
+    KernelType::template run<KernelType>(params);
+}
+
+template<Config CONFIG>
+void run_fused_norm_rope_attn_rope_cast_decode_stream_k_kernel(const ParamT<CONFIG.FWD_MODE>& params) {
+    using KernelType = KernelStreamK<CONFIG>;
     KernelType::template run<KernelType>(params);
 }
 

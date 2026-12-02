@@ -107,6 +107,7 @@ def decode(
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
     balanced: bool = False,
+    stream_k: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Fused Decoding kernel: Q Norm + Q RoPE + Core Attn (decode, with paged FP8 KV cache) + O RoPE + O cast to FP8, for DeepSeek-V4.1
@@ -149,6 +150,10 @@ def decode(
         extra_topk_length: optional, [s_q], int32. Actual valid extra topk count of the request
         balanced: bool. On CUDA with h_q = 64 and an fp4 extra KV cache, run the variant launched with
             programmatic dependent launch, whose prologue overlaps the previous kernel. Ignored otherwise
+        stream_k: bool. On CUDA with h_q = 64 and an fp4 extra KV cache, when s_q leaves the last wave of
+            one-token CTAs partly empty, cut the (token, KV block) units into one equal range per SM; a token cut
+            between two CTAs is merged by the kernel, so its outputs match the stock kernel's within the tolerance
+            of a different reduction order. Takes precedence over `balanced`; runs the stock kernel otherwise
 
     Returns:
         - out_fp8: [s_q, n_wv_group, wv_group_size * d_v], fp8_e4m3, quantized attention result (wv_group_size = h_q / n_wv_group)
@@ -160,7 +165,7 @@ def decode(
         attn_sink, topk_length,
         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, balanced
+        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, balanced, stream_k
     )
     return out_fp8, out_sf, lse
 
